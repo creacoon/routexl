@@ -1,7 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace RouteXL;
 
+use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
 use RouteXL\Exception\NotEnoughLocationsException;
 use RouteXL\Exception\RequestException;
 
@@ -12,193 +17,134 @@ use RouteXL\Exception\RequestException;
  *
  * For the full copyright and license information, please view the LICENSE
  * file that was distributed with this source code.
- *
- * Location example:
- * array(
- *  'name' => '5',
- *   'lat' => 52.3702,
- *   'lng' => 4.8951,
- *   'servicetime' => 5,
- *   'restrictions' => array(
- *       'ready' => 15,
- *       'due' => 60
- *   )
- *
  */
-
 class RouteXL
 {
+    public const API_ENDPOINT = 'https://api.routexl.com/';
 
-    /**
-     * RouteXL API Endpoint URL
-     * @var string
-     */
-    protected $api_endpoint = 'https://api.routexl.com/';
-
-    /**
-     * API Username
-     * @var string
-     */
-    protected $username = '';
-
-    /**
-     * API Password
-     * @var string
-     */
-    protected $password = '';
-
-    /**
-     * Array of locations
-     * @var array
-     */
-    protected $itinerary = array();
-
-    /**
-     * Skip the optimization of the route?
-     * @var boolean
-     */
-    protected $skip_itinerary_optimization;
-
-    /**
-     * API Request result
-     * @var Object
-     */
-    protected $result;
-
-    /**
-     * API Request HTTP response
-     * @var integer
-     */
-    protected $http_code = 0;
-
-    /**
-     * Possible HTTP responses
-     * @var array
-     */
-    protected static $http_codes = array(
-        ''  => '--No HTTP Status--',
+    /** @var array<int, string> */
+    protected const HTTP_MESSAGES = [
         200 => 'OK',
         204 => 'No distance matrix, tour or route was found',
         401 => 'Authentication problem',
         403 => 'Too many locations for your subscription',
         409 => 'No input or no locations found',
         429 => 'Another route in progress',
-    );
+    ];
 
-    /**
-     * Create RouteXL instance
-     * @param string $username
-     * @param string $password
-     */
-    public function __construct($username, $password)
-    {
-        $this->username = $username;
-        $this->password = $password;
+    /** @var array<int, array<string, mixed>> */
+    protected array $itinerary = [];
 
-        $this->skip_itinerary_optimization = false;
+    protected bool $skipItineraryOptimization = false;
+
+    protected string $result = '';
+
+    protected int $httpCode = 0;
+
+    protected ClientInterface $client;
+
+    public function __construct(
+        protected string $username,
+        protected string $password,
+        ?ClientInterface $client = null,
+    ) {
+        $this->client = $client ?? new Client([
+            'base_uri' => self::API_ENDPOINT,
+            'timeout' => 60,
+        ]);
     }
 
     /**
-     * RouteXL API status
-     * @return boolean Returns true when API is online
+     * @throws RequestException when the API is unreachable or the credentials are wrong
      */
-    public function apiStatus()
+    public function apiStatus(): bool
     {
-        $this->doRequest(
-            'status/creacoon',
-            ['auth' => [$this->username, $this->password]]);
+        $this->doRequest('GET', 'status/creacoon');
 
-        if ($this->http_code != 200 && $this->result->echo != 'creacoon')
-            throw new RequestException($this->getHttpMessage());
+        if (($this->getResult()->echo ?? null) !== 'creacoon') {
+            throw new RequestException('Unexpected status response from RouteXL', $this->httpCode);
+        }
 
         return true;
     }
 
     /**
-     * Fill the itinerary
-     * @param array $locations
+     * @param array<int, array<string, mixed>> $locations
      */
-    public function addLocations(array $locations)
+    public function addLocations(array $locations): void
     {
         foreach ($locations as $location) {
             $this->itinerary[] = $location;
         }
     }
 
-    /**
-     * Skip route optimization
-     * @return void
-     */
-    public function skipOptimization()
+    public function skipOptimization(): void
     {
-        $this->skip_itinerary_optimization = true;
+        $this->skipItineraryOptimization = true;
     }
 
     /**
-     * Optimize the itinerary
-     * @return boolean Returns true on success
+     * @throws NotEnoughLocationsException
+     * @throws RequestException
      */
-    public function tour()
+    public function tour(): bool
     {
-        if (count($this->itinerary) < 2) throw new NotEnoughLocationsException('Not enough locations available to route (min 2).');
-
-        $body = 'locations=' . json_encode($this->itinerary);
-
-        if ($this->skip_itinerary_optimization) {
-            $body .= '&skipOptimisation=true';
+        if (count($this->itinerary) < 2) {
+            throw new NotEnoughLocationsException('Not enough locations available to route (min 2).');
         }
 
-        $this->doRequest(
-            'tour',
-            [
-                'auth' => [$this->username, $this->password],
-                'body' => $body
-            ],
-            'POST');
+        $formParams = ['locations' => json_encode($this->itinerary, JSON_THROW_ON_ERROR)];
+
+        if ($this->skipItineraryOptimization) {
+            $formParams['skipOptimisation'] = 'true';
+        }
+
+        $this->doRequest('POST', 'tour', ['form_params' => $formParams]);
 
         return true;
     }
 
-    /**
-     * Get the result from the API
-     * @return Object
-     */
-    public function getResult()
+    public function getResult(): mixed
     {
-        return json_decode((string) $this->result);
+        return json_decode($this->result);
+    }
+
+    public function getHttpCode(): int
+    {
+        return $this->httpCode;
+    }
+
+    public function getHttpMessage(): string
+    {
+        return self::HTTP_MESSAGES[$this->httpCode] ?? "Unexpected HTTP status {$this->httpCode}";
     }
 
     /**
-     * Get the message belonging to a HTTP status
-     * @return string HTTP Message
+     * @param array<string, mixed> $options
+     *
+     * @throws RequestException
      */
-    public function getHttpMessage()
-    {
-        return $http_codes[$this->http_code];
-    }
-
-    /**
-     * Make a request to the RouteXL API
-     * @param  string $method  API Method to call
-     * @param  array  $options Options array
-     * @param  string $type    Request type
-     * @return Object          Result object
-     */
-    protected function doRequest($method, $options, $type='GET')
+    protected function doRequest(string $type, string $method, array $options = []): void
     {
         $this->result = '';
+        $this->httpCode = 0;
 
-        $client = new \GuzzleHttp\Client();
-        $r = $client->request(
-            $type,
-            $this->api_endpoint . $method,
-            $options);
+        try {
+            $response = $this->client->request($type, self::API_ENDPOINT . $method, [
+                'auth' => [$this->username, $this->password],
+                'http_errors' => false,
+                ...$options,
+            ]);
+        } catch (GuzzleException $exception) {
+            throw new RequestException("RouteXL request failed: {$exception->getMessage()}", 0, $exception);
+        }
 
-        $this->http_code = $r->getStatusCode();
+        $this->httpCode = $response->getStatusCode();
 
-        if ($this->http_code != 200) throw new RequestException($this->getHttpMessage());
+        if ($this->httpCode !== 200) {
+            throw new RequestException($this->getHttpMessage(), $this->httpCode);
+        }
 
-        $this->result = $r->getBody();
+        $this->result = (string) $response->getBody();
     }
-
 }
